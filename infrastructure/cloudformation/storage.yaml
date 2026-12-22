@@ -1,0 +1,81 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >
+  FSANZ Regulatory Assistant - Application Storage Infrastructure.
+  Creates the S3 bucket used for regulatory documents,
+  uploaded files, processed data and generated application outputs.
+
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: fsanz
+    Description: Project prefix used for AWS resource naming.
+
+Resources:
+
+  # ==========================================================
+  # APPLICATION DATA BUCKET
+  # ==========================================================
+
+  ApplicationDataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+
+      BucketName: !Sub "${ProjectName}-application-data-${AWS::AccountId}"
+
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+      VersioningConfiguration:
+        Status: Enabled
+
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldNoncurrentVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-application-data"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Storage
+
+
+# ============================================================
+# OUTPUTS
+# ============================================================
+
+Outputs:
+
+  ApplicationDataBucketName:
+    Description: S3 bucket used by the FSANZ backend application
+    Value: !Ref ApplicationDataBucket
+    Export:
+      Name: !Sub "${ProjectName}-app-data-bucket-name"
+
+  ApplicationDataBucketArn:
+    Description: ARN of the FSANZ application data bucket
+    Value: !GetAtt ApplicationDataBucket.Arn
+    Export:
+      Name: !Sub "${ProjectName}-app-data-bucket-arn"

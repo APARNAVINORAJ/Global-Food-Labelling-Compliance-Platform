@@ -1,0 +1,821 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >
+  FSANZ Regulatory Assistant - Infrastructure CI/CD Coordinator.
+  Creates the central CodePipeline and CodeBuild project that watches
+  the main branch, detects infrastructure/backend/frontend changes,
+  deploys infrastructure and coordinates application pipelines.
+
+
+# ============================================================
+# PARAMETERS
+# ============================================================
+
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: fsanz
+    Description: Project prefix used for AWS resource naming.
+
+
+  GitHubConnectionArn:
+    Type: String
+    Description: ARN of the AWS CodeConnections connection to GitHub.
+
+
+  GitHubOwner:
+    Type: String
+    Default: food-systems-collective
+    Description: GitHub organisation or repository owner.
+
+
+  GitHubRepository:
+    Type: String
+    Default: regulatory-compliance-assistant-new-repo
+    Description: GitHub repository name.
+
+
+  GitHubBranch:
+    Type: String
+    Default: main
+    Description: GitHub branch monitored by the deployment coordinator.
+
+
+  PineconeSecretArn:
+    Type: String
+    NoEcho: true
+    Description: >
+      ARN of the AWS Secrets Manager secret containing
+      the PINECONE_API_KEY key/value pair.
+
+
+  InitialAdminEmail:
+    Type: String
+    Default: ""
+    Description: >
+      Optional email address used to bootstrap the initial
+      Cognito administrator.
+
+
+  DeploymentStateParameter:
+    Type: String
+    Default: /fsanz/deployment/last-successful-commit
+    Description: >
+      SSM Parameter Store key containing the last successfully
+      deployed Git commit.
+
+
+# ============================================================
+# RESOURCES
+# ============================================================
+
+Resources:
+
+
+  # ==========================================================
+  # PIPELINE ARTIFACT BUCKET
+  # ==========================================================
+
+  InfrastructurePipelineArtifactBucket:
+    Type: AWS::S3::Bucket
+
+    Properties:
+
+      BucketName:
+        !Sub "${ProjectName}-infrastructure-pipeline-${AWS::AccountId}"
+
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+      VersioningConfiguration:
+        Status: Enabled
+
+      Tags:
+
+        - Key: Name
+          Value: !Sub "${ProjectName}-infrastructure-pipeline"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: CICD
+
+
+  # ==========================================================
+  # INFRASTRUCTURE CODEBUILD ROLE
+  #
+  # This is the deployment/orchestration role.
+  #
+  # The RMIT permissions boundary remains the effective upper
+  # permission limit for this role.
+  # ==========================================================
+
+  InfrastructureCodeBuildRole:
+    Type: AWS::IAM::Role
+
+    Properties:
+
+      RoleName:
+        !Sub "rmit-workload-${ProjectName}-infrastructure-codebuild-role"
+
+      PermissionsBoundary:
+        !Sub "arn:aws:iam::${AWS::AccountId}:policy/your-permissions-boundary"
+
+      AssumeRolePolicyDocument:
+
+        Version: "2012-10-17"
+
+        Statement:
+
+          - Effect: Allow
+
+            Principal:
+              Service:
+                - codebuild.amazonaws.com
+
+            Action:
+              - sts:AssumeRole
+
+
+      Policies:
+
+
+        # ------------------------------------------------------
+        # CLOUDWATCH LOGS
+        # ------------------------------------------------------
+
+        - PolicyName:
+            !Sub "${ProjectName}-infrastructure-codebuild-logs"
+
+          PolicyDocument:
+
+            Version: "2012-10-17"
+
+            Statement:
+
+              - Effect: Allow
+
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+
+                Resource: "*"
+
+
+        # ------------------------------------------------------
+        # GITHUB FULL CLONE
+        #
+        # CODEBUILD_CLONE_REF requires the downstream CodeBuild
+        # role to have permission to use the CodeConnection.
+        # ------------------------------------------------------
+
+        - PolicyName:
+            !Sub "${ProjectName}-infrastructure-github-connection"
+
+          PolicyDocument:
+
+            Version: "2012-10-17"
+
+            Statement:
+
+              - Effect: Allow
+
+                Action:
+                  - codeconnections:UseConnection
+                  - codestar-connections:UseConnection
+
+                Resource:
+                  - !Ref GitHubConnectionArn
+
+              - Effect: Allow
+
+                Action:
+                  - codeconnections:PassConnection
+
+                Resource:
+                  - !Ref GitHubConnectionArn
+
+
+              - Effect: Allow
+
+                Action:
+                  - codestar-connections:PassConnection
+
+                Resource: "*"
+
+                Condition:
+                  StringEquals:
+                    codestar-connections:PassedToService: codepipeline.amazonaws.com
+
+
+        # ------------------------------------------------------
+        # PIPELINE ARTIFACT BUCKET
+        # ------------------------------------------------------
+
+        - PolicyName:
+            !Sub "${ProjectName}-infrastructure-artifacts"
+
+          PolicyDocument:
+
+            Version: "2012-10-17"
+
+            Statement:
+
+              - Effect: Allow
+
+                Action:
+                  - s3:GetBucketLocation
+                  - s3:GetBucketVersioning
+                  - s3:ListBucket
+
+                Resource:
+                  - !GetAtt InfrastructurePipelineArtifactBucket.Arn
+
+
+              - Effect: Allow
+
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+
+                Resource:
+                  - !Sub "${InfrastructurePipelineArtifactBucket.Arn}/*"
+
+
+        # ------------------------------------------------------
+        # DEPLOYMENT CHECKPOINT
+        # ------------------------------------------------------
+
+        - PolicyName:
+            !Sub "${ProjectName}-deployment-checkpoint"
+
+          PolicyDocument:
+
+            Version: "2012-10-17"
+
+            Statement:
+
+              - Effect: Allow
+
+                Action:
+                  - ssm:GetParameter
+                  - ssm:PutParameter
+
+                Resource:
+                  - !Sub >
+                    arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${DeploymentStateParameter}
+
+
+        # ------------------------------------------------------
+        # INFRASTRUCTURE + APPLICATION DEPLOYMENT
+        #
+        # deploy.sh manages multiple CloudFormation stacks
+        # spanning the AWS services below.
+        #
+        # The mandatory RMIT permissions boundary above remains
+        # the upper limit on the role's effective permissions.
+        # ------------------------------------------------------
+
+        - PolicyName:
+            !Sub "${ProjectName}-infrastructure-deployment"
+
+          PolicyDocument:
+
+            Version: "2012-10-17"
+
+            Statement:
+
+              - Effect: Allow
+
+                Action:
+
+                  # CloudFormation
+                  - cloudformation:*
+
+                  # Network
+                  - ec2:*
+
+                  # Load Balancer
+                  - elasticloadbalancing:*
+
+                  # ECS / Fargate
+                  - ecs:*
+
+                  # Container Registry
+                  - ecr:*
+
+                  # Database
+                  - rds:*
+
+                  # Cognito
+                  - cognito-idp:*
+
+                  # Application / Pipeline Storage
+                  - s3:*
+
+                  # Frontend CDN
+                  - cloudfront:*
+
+                  # Monitoring
+                  - cloudwatch:*
+                  - logs:*
+                  - sns:*
+
+                  # Audit
+                  - cloudtrail:*
+
+                  # Backup
+                  - backup:*
+                  - backup-storage:MountCapsule
+
+                  # IAM roles used by application infrastructure
+                  - iam:*
+
+                  # Secrets used by infrastructure/application
+                  - secretsmanager:*
+
+                  # KMS required for RDS-managed master credentials
+                  - kms:DescribeKey
+                  - kms:CreateGrant
+                  - kms:RetireGrant
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+
+                  # Application build projects
+                  - codebuild:*
+
+                  # Backend / frontend pipelines
+                  - codepipeline:*
+
+                  # Deployment state
+                  - ssm:GetParameter
+                  - ssm:PutParameter
+
+                  # Identity check used by deploy.sh
+                  - sts:GetCallerIdentity
+
+                Resource: "*"
+
+
+      Tags:
+
+        - Key: Name
+          Value:
+            !Sub "rmit-workload-${ProjectName}-infrastructure-codebuild-role"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: CICD
+
+
+  # ==========================================================
+  # INFRASTRUCTURE CODEBUILD PROJECT
+  # ==========================================================
+
+  InfrastructureCodeBuildProject:
+    Type: AWS::CodeBuild::Project
+
+    Properties:
+
+      Name:
+        !Sub "${ProjectName}-infrastructure-build"
+
+      ServiceRole:
+        !GetAtt InfrastructureCodeBuildRole.Arn
+
+      TimeoutInMinutes: 120
+
+
+      # -------------------------------------------------------
+      # No output artifact is required.
+      # -------------------------------------------------------
+
+      Artifacts:
+        Type: CODEPIPELINE
+
+
+      # -------------------------------------------------------
+      # Source is provided by CodePipeline.
+      # -------------------------------------------------------
+
+      Source:
+
+        Type: CODEPIPELINE
+
+        BuildSpec:
+          buildspec-infrastructure.yaml
+
+
+      # -------------------------------------------------------
+      # Docker is required because deploy.sh creates the
+      # bootstrap backend container image.
+      # -------------------------------------------------------
+
+      Environment:
+
+        ComputeType:
+          BUILD_GENERAL1_SMALL
+
+        Image:
+          aws/codebuild/standard:7.0
+
+        Type:
+          LINUX_CONTAINER
+
+        PrivilegedMode:
+          true
+
+
+        EnvironmentVariables:
+
+
+          - Name: AWS_REGION
+            Value: !Ref AWS::Region
+
+
+          - Name: PROJECT_NAME
+            Value: !Ref ProjectName
+
+
+          - Name: GITHUB_CONNECTION_ARN
+            Value: !Ref GitHubConnectionArn
+
+
+          - Name: GITHUB_OWNER
+            Value: !Ref GitHubOwner
+
+
+          - Name: GITHUB_REPOSITORY
+            Value: !Ref GitHubRepository
+
+
+          - Name: GITHUB_BRANCH
+            Value: !Ref GitHubBranch
+
+
+          - Name: PINECONE_SECRET_ARN
+            Value: !Ref PineconeSecretArn
+
+
+          - Name: INITIAL_ADMIN_EMAIL
+            Value: !Ref InitialAdminEmail
+
+
+          - Name: DEPLOYMENT_STATE_PARAMETER
+            Value: !Ref DeploymentStateParameter
+
+
+      Tags:
+
+        - Key: Name
+          Value:
+            !Sub "${ProjectName}-infrastructure-build"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: CICD
+
+
+  # ==========================================================
+  # CODEPIPELINE IAM ROLE
+  # ==========================================================
+
+  InfrastructureCodePipelineRole:
+    Type: AWS::IAM::Role
+
+    Properties:
+
+      RoleName:
+        !Sub "rmit-workload-${ProjectName}-infrastructure-codepipeline-role"
+
+      PermissionsBoundary:
+        !Sub "arn:aws:iam::${AWS::AccountId}:policy/your-permissions-boundary"
+
+
+      AssumeRolePolicyDocument:
+
+        Version: "2012-10-17"
+
+        Statement:
+
+          - Effect: Allow
+
+            Principal:
+              Service:
+                - codepipeline.amazonaws.com
+
+            Action:
+              - sts:AssumeRole
+
+
+      Policies:
+
+
+        # ------------------------------------------------------
+        # GITHUB CONNECTION
+        # ------------------------------------------------------
+
+        - PolicyName:
+            !Sub "${ProjectName}-infrastructure-pipeline-connection"
+
+          PolicyDocument:
+
+            Version: "2012-10-17"
+
+            Statement:
+
+              - Effect: Allow
+
+                Action:
+                  - codeconnections:UseConnection
+                  - codestar-connections:UseConnection
+
+                Resource:
+                  - !Ref GitHubConnectionArn
+
+
+        # ------------------------------------------------------
+        # CODEBUILD
+        # ------------------------------------------------------
+
+        - PolicyName:
+            !Sub "${ProjectName}-infrastructure-pipeline-codebuild"
+
+          PolicyDocument:
+
+            Version: "2012-10-17"
+
+            Statement:
+
+              - Effect: Allow
+
+                Action:
+                  - codebuild:StartBuild
+                  - codebuild:BatchGetBuilds
+
+                Resource:
+                  - !GetAtt InfrastructureCodeBuildProject.Arn
+
+
+        # ------------------------------------------------------
+        # PIPELINE ARTIFACT BUCKET
+        # ------------------------------------------------------
+
+        - PolicyName:
+            !Sub "${ProjectName}-infrastructure-pipeline-artifacts"
+
+          PolicyDocument:
+
+            Version: "2012-10-17"
+
+            Statement:
+
+              - Effect: Allow
+
+                Action:
+                  - s3:GetBucketVersioning
+                  - s3:GetBucketLocation
+                  - s3:ListBucket
+
+                Resource:
+                  - !GetAtt InfrastructurePipelineArtifactBucket.Arn
+
+
+              - Effect: Allow
+
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+
+                Resource:
+                  - !Sub "${InfrastructurePipelineArtifactBucket.Arn}/*"
+
+
+      Tags:
+
+        - Key: Name
+          Value:
+            !Sub "rmit-workload-${ProjectName}-infrastructure-codepipeline-role"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: CICD
+
+
+  # ==========================================================
+  # CENTRAL DEPLOYMENT COORDINATOR PIPELINE
+  # ==========================================================
+
+  InfrastructurePipeline:
+    Type: AWS::CodePipeline::Pipeline
+
+    Properties:
+
+      Name:
+        !Sub "${ProjectName}-infrastructure-pipeline"
+
+      RoleArn:
+        !GetAtt InfrastructureCodePipelineRole.Arn
+
+
+      # -------------------------------------------------------
+      # V2 + QUEUED
+      #
+      # Never supersede an active deployment when another main
+      # commit arrives. Process deployments sequentially.
+      # -------------------------------------------------------
+
+      PipelineType: V2
+
+      ExecutionMode: QUEUED
+
+      RestartExecutionOnUpdate: false
+
+
+      ArtifactStore:
+
+        Type: S3
+
+        Location:
+          !Ref InfrastructurePipelineArtifactBucket
+
+
+      Stages:
+
+
+        # =====================================================
+        # SOURCE
+        #
+        # This is the ONLY pipeline that automatically watches
+        # GitHub main.
+        #
+        # CODEBUILD_CLONE_REF gives CodeBuild Git metadata,
+        # allowing git diff / merge-base / rev-parse.
+        # =====================================================
+
+        - Name: Source
+
+          Actions:
+
+            - Name: GitHubSource
+
+              ActionTypeId:
+
+                Category: Source
+                Owner: AWS
+                Provider: CodeStarSourceConnection
+                Version: "1"
+
+
+              Configuration:
+
+                ConnectionArn:
+                  !Ref GitHubConnectionArn
+
+                FullRepositoryId:
+                  !Sub "${GitHubOwner}/${GitHubRepository}"
+
+                BranchName:
+                  !Ref GitHubBranch
+
+                DetectChanges: true
+
+                OutputArtifactFormat:
+                  CODEBUILD_CLONE_REF
+
+
+              OutputArtifacts:
+
+                - Name: SourceArtifact
+
+
+              RunOrder: 1
+
+
+        # =====================================================
+        # COORDINATE
+        # =====================================================
+
+        - Name: CoordinateDeployment
+
+          Actions:
+
+            - Name: CoordinateDeployment
+
+              ActionTypeId:
+
+                Category: Build
+                Owner: AWS
+                Provider: CodeBuild
+                Version: "1"
+
+
+              Configuration:
+
+                ProjectName:
+                  !Ref InfrastructureCodeBuildProject
+
+
+              InputArtifacts:
+
+                - Name: SourceArtifact
+
+
+              RunOrder: 1
+
+
+# ============================================================
+# OUTPUTS
+# ============================================================
+
+Outputs:
+
+
+  InfrastructurePipelineName:
+
+    Description:
+      Central infrastructure/application deployment coordinator pipeline.
+
+    Value:
+      !Ref InfrastructurePipeline
+
+    Export:
+
+      Name:
+        !Sub "${ProjectName}-infrastructure-pipeline-name"
+
+
+  InfrastructureCodeBuildProjectName:
+
+    Description:
+      Infrastructure coordinator CodeBuild project name.
+
+    Value:
+      !Ref InfrastructureCodeBuildProject
+
+    Export:
+
+      Name:
+        !Sub "${ProjectName}-infrastructure-codebuild-name"
+
+
+  InfrastructurePipelineArtifactBucketName:
+
+    Description:
+      S3 bucket used for infrastructure pipeline artifacts.
+
+    Value:
+      !Ref InfrastructurePipelineArtifactBucket
+
+
+  InfrastructureCodeBuildRoleArn:
+
+    Description:
+      IAM role used by the infrastructure coordinator CodeBuild project.
+
+    Value:
+      !GetAtt InfrastructureCodeBuildRole.Arn

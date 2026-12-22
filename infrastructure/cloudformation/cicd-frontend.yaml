@@ -1,0 +1,573 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >
+  FSANZ Regulatory Assistant - Frontend CI/CD Infrastructure.
+  Creates AWS CodePipeline and CodeBuild resources used to
+  build the React frontend, deploy the compiled files to S3,
+  and invalidate the CloudFront cache.
+
+
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: fsanz
+    Description: Project prefix used for AWS resource naming.
+
+
+  GitHubConnectionArn:
+    Type: String
+    Description: ARN of the AWS CodeConnections connection to GitHub.
+
+
+  GitHubOwner:
+    Type: String
+    Default: food-systems-collective
+    Description: GitHub organisation or repository owner.
+
+
+  GitHubRepository:
+    Type: String
+    Default: regulatory-compliance-assistant-new-repo
+    Description: GitHub repository name.
+
+
+  GitHubBranch:
+    Type: String
+    Default: main
+    Description: GitHub branch used for frontend deployment.
+
+
+  FrontendApiUrl:
+    Type: String
+    Default: "/api"
+    Description: >
+      Frontend API base URL used as VITE_API_URL.
+      Production uses /api so CloudFront forwards frontend
+      API requests to the backend Application Load Balancer.
+
+
+
+Resources:
+
+  # ==========================================================
+  # PIPELINE ARTIFACT BUCKET
+  # ==========================================================
+
+  FrontendPipelineArtifactBucket:
+    Type: AWS::S3::Bucket
+
+    Properties:
+
+      BucketName: !Sub "${ProjectName}-frontend-pipeline-${AWS::AccountId}"
+
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+      VersioningConfiguration:
+        Status: Enabled
+
+      Tags:
+
+        - Key: Name
+          Value: !Sub "${ProjectName}-frontend-pipeline"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: CICD
+
+
+
+  # ==========================================================
+  # CODEBUILD IAM ROLE
+  # ==========================================================
+
+  FrontendCodeBuildRole:
+    Type: AWS::IAM::Role
+
+    Properties:
+
+      RoleName: !Sub "rmit-workload-${ProjectName}-frontend-codebuild-role"
+
+      PermissionsBoundary:
+        !Sub "arn:aws:iam::${AWS::AccountId}:policy/your-permissions-boundary"
+
+
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+
+        Statement:
+
+          - Effect: Allow
+
+            Principal:
+              Service:
+                - codebuild.amazonaws.com
+
+            Action:
+              - sts:AssumeRole
+
+
+      Policies:
+
+        - PolicyName: !Sub "${ProjectName}-frontend-codebuild-policy"
+
+          PolicyDocument:
+            Version: "2012-10-17"
+
+            Statement:
+
+              # ------------------------------------------------
+              # CLOUDWATCH LOGS
+              # ------------------------------------------------
+
+              - Effect: Allow
+
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+
+                Resource: "*"
+
+
+              # ------------------------------------------------
+              # PIPELINE ARTIFACT BUCKET
+              # ------------------------------------------------
+
+              - Effect: Allow
+
+                Action:
+                  - s3:GetBucketLocation
+                  - s3:ListBucket
+
+                Resource:
+                  - !GetAtt FrontendPipelineArtifactBucket.Arn
+
+
+              - Effect: Allow
+
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+
+                Resource:
+                  - !Sub "${FrontendPipelineArtifactBucket.Arn}/*"
+
+
+              # ------------------------------------------------
+              # FRONTEND HOSTING S3 BUCKET
+              # ------------------------------------------------
+
+              - Effect: Allow
+
+                Action:
+                  - s3:GetBucketLocation
+                  - s3:ListBucket
+
+                Resource:
+                  Fn::ImportValue:
+                    !Sub "${ProjectName}-frontend-bucket-arn"
+
+
+              - Effect: Allow
+
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+
+                Resource:
+                  Fn::Sub:
+                    - "${FrontendBucketArn}/*"
+                    - FrontendBucketArn:
+                        Fn::ImportValue:
+                          !Sub "${ProjectName}-frontend-bucket-arn"
+
+
+              # ------------------------------------------------
+              # CLOUDFRONT CACHE INVALIDATION
+              # ------------------------------------------------
+
+              - Effect: Allow
+
+                Action:
+                  - cloudfront:CreateInvalidation
+                  - cloudfront:GetInvalidation
+
+                Resource: "*"
+
+
+      Tags:
+
+        - Key: Name
+          Value: !Sub "rmit-workload-${ProjectName}-frontend-codebuild-role"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: CICD
+
+
+
+  # ==========================================================
+  # CODEBUILD PROJECT
+  # ==========================================================
+
+  FrontendCodeBuildProject:
+    Type: AWS::CodeBuild::Project
+
+    Properties:
+
+      Name: !Sub "${ProjectName}-frontend-build"
+
+      ServiceRole: !GetAtt FrontendCodeBuildRole.Arn
+
+
+      Artifacts:
+        Type: CODEPIPELINE
+
+
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: buildspec-frontend.yaml
+
+
+      Environment:
+
+        ComputeType: BUILD_GENERAL1_SMALL
+
+        Image: aws/codebuild/standard:7.0
+
+        Type: LINUX_CONTAINER
+
+        PrivilegedMode: false
+
+
+        EnvironmentVariables:
+
+          - Name: AWS_DEFAULT_REGION
+            Value: !Ref AWS::Region
+
+
+          - Name: FRONTEND_BUCKET_NAME
+            Value:
+              Fn::ImportValue:
+                !Sub "${ProjectName}-frontend-bucket-name"
+
+
+          - Name: CLOUDFRONT_DISTRIBUTION_ID
+            Value:
+              Fn::ImportValue:
+                !Sub "${ProjectName}-frontend-cloudfront-id"
+
+
+          - Name: VITE_API_URL
+            Value: !Ref FrontendApiUrl
+
+
+          # ----------------------------------------------------
+          # COGNITO FRONTEND CONFIGURATION
+          # ----------------------------------------------------
+
+          - Name: VITE_COGNITO_REGION
+            Value: !Ref AWS::Region
+
+
+          - Name: VITE_COGNITO_USER_POOL_ID
+            Value:
+              Fn::ImportValue:
+                !Sub "${ProjectName}-user-pool-id"
+
+
+          - Name: VITE_COGNITO_CLIENT_ID
+            Value:
+              Fn::ImportValue:
+                !Sub "${ProjectName}-web-client-id"
+
+
+      Tags:
+
+        - Key: Name
+          Value: !Sub "${ProjectName}-frontend-build"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: CICD
+
+
+
+  # ==========================================================
+  # CODEPIPELINE IAM ROLE
+  # ==========================================================
+
+  FrontendCodePipelineRole:
+    Type: AWS::IAM::Role
+
+    Properties:
+
+      RoleName: !Sub "rmit-workload-${ProjectName}-frontend-codepipeline-role"
+
+      PermissionsBoundary:
+        !Sub "arn:aws:iam::${AWS::AccountId}:policy/your-permissions-boundary"
+
+
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+
+        Statement:
+
+          - Effect: Allow
+
+            Principal:
+              Service:
+                - codepipeline.amazonaws.com
+
+            Action:
+              - sts:AssumeRole
+
+
+      Policies:
+
+        - PolicyName: !Sub "${ProjectName}-frontend-codepipeline-policy"
+
+          PolicyDocument:
+            Version: "2012-10-17"
+
+            Statement:
+
+              # ------------------------------------------------
+              # GITHUB CODECONNECTION
+              # ------------------------------------------------
+
+              - Effect: Allow
+
+                Action:
+                  - codeconnections:UseConnection
+                  - codestar-connections:UseConnection
+
+                Resource:
+                  - !Ref GitHubConnectionArn
+
+
+              # ------------------------------------------------
+              # CODEBUILD
+              # ------------------------------------------------
+
+              - Effect: Allow
+
+                Action:
+                  - codebuild:StartBuild
+                  - codebuild:BatchGetBuilds
+
+                Resource:
+                  - !GetAtt FrontendCodeBuildProject.Arn
+
+
+              # ------------------------------------------------
+              # ARTIFACT BUCKET
+              # ------------------------------------------------
+
+              - Effect: Allow
+
+                Action:
+                  - s3:GetBucketVersioning
+                  - s3:GetBucketLocation
+                  - s3:ListBucket
+
+                Resource:
+                  - !GetAtt FrontendPipelineArtifactBucket.Arn
+
+
+              - Effect: Allow
+
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+
+                Resource:
+                  - !Sub "${FrontendPipelineArtifactBucket.Arn}/*"
+
+
+      Tags:
+
+        - Key: Name
+          Value: !Sub "rmit-workload-${ProjectName}-frontend-codepipeline-role"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: CICD
+
+
+
+  # ==========================================================
+  # FRONTEND CODEPIPELINE
+  # ==========================================================
+
+  FrontendPipeline:
+    Type: AWS::CodePipeline::Pipeline
+
+    Properties:
+
+      Name: !Sub "${ProjectName}-frontend-pipeline"
+
+      PipelineType: V2
+
+      ExecutionMode: QUEUED
+
+      RestartExecutionOnUpdate: false
+
+      RoleArn: !GetAtt FrontendCodePipelineRole.Arn
+
+
+      ArtifactStore:
+
+        Type: S3
+
+        Location: !Ref FrontendPipelineArtifactBucket
+
+
+      Stages:
+
+        # =====================================================
+        # SOURCE STAGE
+        # =====================================================
+
+        - Name: Source
+
+          Actions:
+
+            - Name: GitHubSource
+
+              ActionTypeId:
+                Category: Source
+                Owner: AWS
+                Provider: CodeStarSourceConnection
+                Version: "1"
+
+              Configuration:
+
+                ConnectionArn: !Ref GitHubConnectionArn
+
+                FullRepositoryId:
+                  !Sub "${GitHubOwner}/${GitHubRepository}"
+
+                BranchName: !Ref GitHubBranch
+
+                DetectChanges: false
+
+              OutputArtifacts:
+                - Name: SourceArtifact
+
+              RunOrder: 1
+
+
+        # =====================================================
+        # BUILD AND DEPLOY STAGE
+        # =====================================================
+
+        - Name: BuildAndDeploy
+
+          Actions:
+
+            - Name: BuildFrontend
+
+              ActionTypeId:
+                Category: Build
+                Owner: AWS
+                Provider: CodeBuild
+                Version: "1"
+
+              Configuration:
+
+                ProjectName:
+                  !Ref FrontendCodeBuildProject
+
+              InputArtifacts:
+                - Name: SourceArtifact
+
+              RunOrder: 1
+
+
+
+# ============================================================
+# OUTPUTS
+# ============================================================
+
+Outputs:
+
+  FrontendPipelineName:
+    Description: Frontend CodePipeline Name
+
+    Value:
+      !Ref FrontendPipeline
+
+    Export:
+      Name:
+        !Sub "${ProjectName}-frontend-pipeline-name"
+
+
+  FrontendCodeBuildProjectName:
+    Description: Frontend CodeBuild Project Name
+
+    Value:
+      !Ref FrontendCodeBuildProject
+
+    Export:
+      Name:
+        !Sub "${ProjectName}-frontend-codebuild-name"
+
+
+  FrontendPipelineArtifactBucketName:
+    Description: S3 bucket used for frontend CI/CD pipeline artifacts
+
+    Value:
+      !Ref FrontendPipelineArtifactBucket
+
+
+  FrontendPipelineArtifactBucketArn:
+    Description: ARN of frontend CI/CD pipeline artifact bucket
+
+    Value:
+      !GetAtt FrontendPipelineArtifactBucket.Arn

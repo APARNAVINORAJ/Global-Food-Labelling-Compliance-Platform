@@ -1,0 +1,229 @@
+version: 0.2
+
+phases:
+
+  # ==========================================================
+  # INSTALL
+  # ==========================================================
+
+  install:
+
+    runtime-versions:
+      python: 3.12
+
+    commands:
+
+      - echo Installing backend dependencies for automated tests...
+
+      - python -m pip install --upgrade pip
+
+      - python -m pip install -r backend/requirements.txt
+
+
+  # ==========================================================
+  # PRE-BUILD
+  #
+  # Tests must pass before an image can be built or deployed.
+  # ==========================================================
+
+  pre_build:
+
+    commands:
+
+      - echo Running backend automated tests...
+
+      - cd backend && python -m pytest -q && cd ..
+
+      - echo Backend tests completed successfully.
+
+
+      # -------------------------------------------------------
+      # ECR LOGIN
+      # -------------------------------------------------------
+
+      - echo Logging in to Amazon ECR...
+
+      - ECR_REGISTRY="${ECR_REPOSITORY_URI%%/*}"
+
+      - aws ecr get-login-password --region "$AWS_DEFAULT_REGION" |
+        docker login
+        --username AWS
+        --password-stdin "$ECR_REGISTRY"
+
+
+      # -------------------------------------------------------
+      # IMAGE TAG
+      #
+      # Use the Git commit SHA for traceability.
+      # -------------------------------------------------------
+
+      - IMAGE_TAG=$(echo "$CODEBUILD_RESOLVED_SOURCE_VERSION" | cut -c 1-7)
+
+      - echo Image tag is "$IMAGE_TAG"
+
+
+  # ==========================================================
+  # BUILD
+  # ==========================================================
+
+  build:
+
+    commands:
+
+      - echo Building FastAPI Docker image...
+
+      - docker build
+        -t "$ECR_REPOSITORY_URI:$IMAGE_TAG"
+        ./backend
+
+      - docker tag
+        "$ECR_REPOSITORY_URI:$IMAGE_TAG"
+        "$ECR_REPOSITORY_URI:latest"
+
+
+  # ==========================================================
+  # POST-BUILD
+  # ==========================================================
+
+  post_build:
+
+    commands:
+
+      # ========================================================
+      # PUSH IMAGE
+      # ========================================================
+
+      - echo Pushing Docker images to ECR...
+
+      - docker push "$ECR_REPOSITORY_URI:$IMAGE_TAG"
+
+      - docker push "$ECR_REPOSITORY_URI:latest"
+
+
+      # ========================================================
+      # RESOLVE CURRENT ECS TASK DEFINITION
+      #
+      # Do not import a fixed task-definition revision through
+      # CloudFormation. The ECS service is the source of truth
+      # for the currently active task definition.
+      # ========================================================
+
+      - echo Resolving current ECS task definition...
+
+      - |
+        CURRENT_TASK_DEFINITION_ARN=$(aws ecs describe-services \
+          --cluster "$ECS_CLUSTER_NAME" \
+          --services "$ECS_SERVICE_NAME" \
+          --region "$AWS_DEFAULT_REGION" \
+          --query "services[0].taskDefinition" \
+          --output text)
+
+        if [ -z "$CURRENT_TASK_DEFINITION_ARN" ] || \
+           [ "$CURRENT_TASK_DEFINITION_ARN" = "None" ]; then
+
+          echo "Unable to resolve the current ECS task definition."
+          exit 1
+
+        fi
+
+        echo "Current task definition: $CURRENT_TASK_DEFINITION_ARN"
+
+
+      # ========================================================
+      # DATABASE MIGRATION
+      #
+      # Run Alembic using a temporary Fargate task before
+      # deploying the new application version.
+      # ========================================================
+
+      - echo Starting database migration task...
+
+      - |
+        MIGRATION_TASK_ARN=$(aws ecs run-task \
+          --cluster "$ECS_CLUSTER_NAME" \
+          --task-definition "$CURRENT_TASK_DEFINITION_ARN" \
+          --launch-type FARGATE \
+          --network-configuration \
+          "awsvpcConfiguration={subnets=[$ECS_PRIVATE_SUBNET_1,$ECS_PRIVATE_SUBNET_2],securityGroups=[$ECS_SECURITY_GROUP_ID],assignPublicIp=DISABLED}" \
+          --overrides \
+          "{\"containerOverrides\":[{\"name\":\"$ECS_CONTAINER_NAME\",\"command\":[\"alembic\",\"upgrade\",\"head\"]}]}" \
+          --region "$AWS_DEFAULT_REGION" \
+          --query "tasks[0].taskArn" \
+          --output text)
+
+        if [ -z "$MIGRATION_TASK_ARN" ] || \
+           [ "$MIGRATION_TASK_ARN" = "None" ]; then
+
+          echo "Failed to start database migration task."
+          exit 1
+
+        fi
+
+        echo "Migration task started: $MIGRATION_TASK_ARN"
+
+
+      - echo Waiting for database migration to finish...
+
+      - |
+        aws ecs wait tasks-stopped \
+          --cluster "$ECS_CLUSTER_NAME" \
+          --tasks "$MIGRATION_TASK_ARN" \
+          --region "$AWS_DEFAULT_REGION"
+
+
+      - echo Checking database migration result...
+
+      - |
+        MIGRATION_EXIT_CODE=$(aws ecs describe-tasks \
+          --cluster "$ECS_CLUSTER_NAME" \
+          --tasks "$MIGRATION_TASK_ARN" \
+          --region "$AWS_DEFAULT_REGION" \
+          --query "tasks[0].containers[0].exitCode" \
+          --output text)
+
+        MIGRATION_STOP_REASON=$(aws ecs describe-tasks \
+          --cluster "$ECS_CLUSTER_NAME" \
+          --tasks "$MIGRATION_TASK_ARN" \
+          --region "$AWS_DEFAULT_REGION" \
+          --query "tasks[0].stoppedReason" \
+          --output text)
+
+        echo "Migration exit code: $MIGRATION_EXIT_CODE"
+        echo "Migration stop reason: $MIGRATION_STOP_REASON"
+
+        if [ "$MIGRATION_EXIT_CODE" != "0" ]; then
+
+          echo "Database migration failed."
+          echo "Backend deployment will not continue."
+
+          exit 1
+
+        fi
+
+        echo "Database migration completed successfully."
+
+
+      # ========================================================
+      # BACKEND DEPLOYMENT
+      # ========================================================
+
+      - echo Triggering ECS backend deployment...
+
+      - |
+        aws ecs update-service \
+          --cluster "$ECS_CLUSTER_NAME" \
+          --service "$ECS_SERVICE_NAME" \
+          --force-new-deployment \
+          --region "$AWS_DEFAULT_REGION"
+
+
+      - echo Waiting for ECS service to become stable...
+
+      - |
+        aws ecs wait services-stable \
+          --cluster "$ECS_CLUSTER_NAME" \
+          --services "$ECS_SERVICE_NAME" \
+          --region "$AWS_DEFAULT_REGION"
+
+
+      - echo Backend deployment completed successfully.

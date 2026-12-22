@@ -1,0 +1,656 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >
+  FSANZ Regulatory Assistant - Backend Infrastructure.
+  Creates the ECS cluster, CloudWatch log group, Application Load Balancer,
+  target group, listener, Fargate task definition and ECS service
+  required to run the FastAPI backend.
+
+
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: fsanz
+    Description: Project prefix used for AWS resource naming.
+
+
+  BackendImageTag:
+    Type: String
+    Default: latest
+    Description: Docker image tag used by the backend ECS task.
+
+
+  BackendCPU:
+    Type: String
+    Default: "256"
+    Description: CPU units allocated to the Fargate task.
+
+
+  BackendMemory:
+    Type: String
+    Default: "512"
+    Description: Memory allocated to the Fargate task in MiB.
+
+
+  # ==========================================================
+  # BEDROCK CONFIGURATION
+  # ==========================================================
+
+  BedrockModelId:
+    Type: String
+    Default: amazon.nova-lite-v1:0
+    Description: >
+      Amazon Bedrock model ID used for text generation.
+
+
+  BedrockVisionModelId:
+    Type: String
+    Default: amazon.nova-lite-v1:0
+    Description: >
+      Amazon Bedrock model ID used for image and vision processing.
+
+
+  BedrockEmbeddingModelId:
+    Type: String
+    Default: amazon.titan-embed-text-v2:0
+    Description: >
+      Amazon Bedrock embedding model used for regulatory
+      document vector generation and semantic retrieval.
+
+
+  # ==========================================================
+  # PINECONE CONFIGURATION
+  # ==========================================================
+
+  PineconeIndexName:
+    Type: String
+    Default: gflc-regulatory
+    Description: >
+      Pinecone index used for regulatory semantic retrieval.
+
+
+  PineconeNamespace:
+    Type: String
+    Default: fsanz-regulatory-v1
+    Description: > 
+      Pinecone namespace used for regulatory document vectors
+      by the FSANZ Regulatory Assistant.
+
+
+  PineconeSecretArn:
+    Type: String
+    NoEcho: true
+    Description: >
+      ARN of the AWS Secrets Manager secret containing
+      the PINECONE_API_KEY key/value pair.
+
+
+  # ==========================================================
+  # REGULATORY STORAGE CONFIGURATION
+  # ==========================================================
+
+  RegulatoryS3Prefix:
+    Type: String
+    Default: regulations
+    Description: >
+      S3 prefix containing regulatory source documents.
+
+
+
+Resources:
+
+  # ==========================================================
+  # ECS CLUSTER
+  # ==========================================================
+
+  ECSCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+
+      ClusterName: !Sub "${ProjectName}-ecs-cluster"
+
+      ClusterSettings:
+        - Name: containerInsights
+          Value: enabled
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-ecs-cluster"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Backend
+
+
+  # ==========================================================
+  # CLOUDWATCH LOG GROUP
+  #
+  # FastAPI container logs will be written here.
+  # ==========================================================
+
+  BackendLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+
+      LogGroupName: !Sub "/aws/ecs/${ProjectName}-backend"
+
+      RetentionInDays: 14
+
+      Tags:
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Backend
+
+
+  # ==========================================================
+  # APPLICATION LOAD BALANCER
+  #
+  # Public entry point for the FastAPI backend.
+  # ==========================================================
+
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+
+      Name: !Sub "${ProjectName}-alb"
+
+      Scheme: internet-facing
+
+      Type: application
+
+      IpAddressType: ipv4
+
+      Subnets:
+        - Fn::ImportValue: fsanz-public-subnet-1-id
+        - Fn::ImportValue: fsanz-public-subnet-2-id
+
+      SecurityGroups:
+        - Fn::ImportValue: fsanz-alb-sg-id
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-alb"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Backend
+
+
+  # ==========================================================
+  # BACKEND TARGET GROUP
+  #
+  # Fargate uses awsvpc networking, so targets are registered
+  # using their private IP addresses.
+  # ==========================================================
+
+  BackendTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+
+      Name: !Sub "${ProjectName}-backend-tg"
+
+      VpcId:
+        Fn::ImportValue: fsanz-vpc-id
+
+      Protocol: HTTP
+
+      Port: 8000
+
+      TargetType: ip
+
+      HealthCheckEnabled: true
+
+      HealthCheckProtocol: HTTP
+
+      HealthCheckPort: traffic-port
+
+      HealthCheckPath: /health
+
+      HealthCheckIntervalSeconds: 30
+
+      HealthCheckTimeoutSeconds: 5
+
+      HealthyThresholdCount: 2
+
+      UnhealthyThresholdCount: 3
+
+      Matcher:
+        HttpCode: "200"
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-backend-tg"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Backend
+
+
+  # ==========================================================
+  # TEMPORARY HTTP LISTENER
+  #
+  # Used for initial application testing.
+  #
+  # HTTPS 443 with ACM will be added later.
+  # ==========================================================
+
+  HTTPListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+
+      Port: 80
+
+      Protocol: HTTP
+
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref BackendTargetGroup
+
+
+  # ==========================================================
+  # FARGATE TASK DEFINITION
+  #
+  # Defines how the FastAPI Docker container is run.
+  # ==========================================================
+
+  BackendTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+
+      Family: !Sub "${ProjectName}-backend-task"
+
+      RequiresCompatibilities:
+        - FARGATE
+
+      NetworkMode: awsvpc
+
+      Cpu: !Ref BackendCPU
+
+      Memory: !Ref BackendMemory
+
+      ExecutionRoleArn:
+        Fn::ImportValue: fsanz-ecs-execution-role-arn
+
+      TaskRoleArn:
+        Fn::ImportValue: fsanz-ecs-task-role-arn
+
+
+      ContainerDefinitions:
+
+        - Name: !Sub "${ProjectName}-backend"
+
+          Image:
+            Fn::Sub:
+              - "${RepositoryUri}:${ImageTag}"
+              - RepositoryUri:
+                  Fn::ImportValue: fsanz-backend-ecr-uri
+                ImageTag: !Ref BackendImageTag
+
+          Essential: true
+
+          PortMappings:
+            - ContainerPort: 8000
+              Protocol: tcp
+
+
+          # ====================================================
+          # APPLICATION ENVIRONMENT VARIABLES
+          # ====================================================
+
+          Environment:
+
+            # --------------------------------------------------
+            # AWS
+            # --------------------------------------------------
+
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+
+
+            # --------------------------------------------------
+            # DATABASE
+            # --------------------------------------------------
+
+            - Name: DB_HOST
+              Value:
+                Fn::ImportValue: fsanz-db-endpoint
+
+
+            - Name: DB_PORT
+              Value:
+                Fn::ImportValue: fsanz-db-port
+
+
+            - Name: DB_NAME
+              Value: fsanzdb
+
+
+            - Name: DB_SECRET_ARN
+              Value:
+                Fn::ImportValue: fsanz-db-master-secret-arn
+
+
+            # --------------------------------------------------
+            # APPLICATION / REGULATORY S3 STORAGE
+            # --------------------------------------------------
+
+            # Retained for compatibility with existing backend
+            # components that still use S3_BUCKET.
+
+            - Name: S3_BUCKET
+              Value:
+                Fn::ImportValue: fsanz-app-data-bucket-name
+
+
+            - Name: S3_BUCKET_NAME
+              Value:
+                Fn::ImportValue: fsanz-app-data-bucket-name
+
+
+            - Name: REGULATORY_S3_BUCKET
+              Value:
+                Fn::ImportValue: fsanz-app-data-bucket-name
+
+
+            - Name: REGULATORY_S3_PREFIX
+              Value: !Ref RegulatoryS3Prefix
+
+
+            # --------------------------------------------------
+            # COGNITO AUTHENTICATION
+            # --------------------------------------------------
+
+            - Name: COGNITO_USER_POOL_ID
+              Value:
+                Fn::ImportValue: fsanz-user-pool-id
+
+
+            - Name: COGNITO_CLIENT_ID
+              Value:
+                Fn::ImportValue: fsanz-web-client-id
+
+
+            # --------------------------------------------------
+            # AMAZON BEDROCK
+            # --------------------------------------------------
+
+            - Name: BEDROCK_MODEL_ID
+              Value: !Ref BedrockModelId
+
+
+            - Name: BEDROCK_VISION_MODEL_ID
+              Value: !Ref BedrockVisionModelId
+
+
+            - Name: BEDROCK_EMBEDDING_MODEL_ID
+              Value: !Ref BedrockEmbeddingModelId
+
+
+            # --------------------------------------------------
+            # PINECONE
+            # --------------------------------------------------
+
+            - Name: PINECONE_INDEX_NAME
+              Value: !Ref PineconeIndexName
+
+
+            - Name: PINECONE_NAMESPACE
+              Value: !Ref PineconeNamespace
+
+
+          # ====================================================
+          # SECURE SECRETS
+          #
+          # Secret values are injected directly by ECS from
+          # AWS Secrets Manager and never stored in this file.
+          # ====================================================
+
+          Secrets:
+
+            - Name: PINECONE_API_KEY
+
+              # The Secrets Manager secret contains:
+              #
+              # {
+              #   "PINECONE_API_KEY": "..."
+              # }
+              #
+              # ECS retrieves only the PINECONE_API_KEY JSON key.
+
+              ValueFrom:
+                !Sub "${PineconeSecretArn}:PINECONE_API_KEY::"
+
+
+          # ====================================================
+          # CLOUDWATCH LOGGING
+          # ====================================================
+
+          LogConfiguration:
+
+            LogDriver: awslogs
+
+            Options:
+
+              awslogs-group: !Ref BackendLogGroup
+
+              awslogs-region: !Ref AWS::Region
+
+              awslogs-stream-prefix: backend
+
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-backend-task"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Backend
+
+
+  # ==========================================================
+  # ECS SERVICE
+  #
+  # Keeps the FastAPI Fargate task running and registers
+  # the task with the backend target group.
+  # ==========================================================
+
+  BackendECSService:
+    Type: AWS::ECS::Service
+
+    DependsOn:
+      - HTTPListener
+
+    Properties:
+
+      ServiceName: !Sub "${ProjectName}-backend-service"
+
+      Cluster: !Ref ECSCluster
+
+      TaskDefinition: !Ref BackendTaskDefinition
+
+      LaunchType: FARGATE
+
+      DesiredCount: 1
+
+      HealthCheckGracePeriodSeconds: 60
+
+      DeploymentConfiguration:
+
+        MinimumHealthyPercent: 0
+
+        MaximumPercent: 200
+
+        DeploymentCircuitBreaker:
+
+          Enable: true
+
+          Rollback: true
+
+
+      NetworkConfiguration:
+
+        AwsvpcConfiguration:
+
+          AssignPublicIp: DISABLED
+
+          Subnets:
+            - Fn::ImportValue: fsanz-private-app-subnet-1-id
+            - Fn::ImportValue: fsanz-private-app-subnet-2-id
+
+          SecurityGroups:
+            - Fn::ImportValue: fsanz-ecs-sg-id
+
+
+      LoadBalancers:
+
+        - ContainerName: !Sub "${ProjectName}-backend"
+
+          ContainerPort: 8000
+
+          TargetGroupArn: !Ref BackendTargetGroup
+
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-backend-service"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Backend
+
+
+# ============================================================
+# OUTPUTS
+# ============================================================
+
+Outputs:
+
+  ECSClusterName:
+    Description: ECS Cluster Name
+    Value: !Ref ECSCluster
+
+    Export:
+      Name: !Sub "${ProjectName}-ecs-cluster-name"
+
+
+  ECSClusterArn:
+    Description: ECS Cluster ARN
+    Value: !GetAtt ECSCluster.Arn
+
+    Export:
+      Name: !Sub "${ProjectName}-ecs-cluster-arn"
+
+
+  BackendLogGroupName:
+    Description: CloudWatch Log Group for FastAPI backend
+    Value: !Ref BackendLogGroup
+
+    Export:
+      Name: !Sub "${ProjectName}-backend-log-group"
+
+
+  ApplicationLoadBalancerArn:
+    Description: Application Load Balancer ARN
+    Value: !Ref ApplicationLoadBalancer
+
+    Export:
+      Name: !Sub "${ProjectName}-alb-arn"
+
+
+  ApplicationLoadBalancerDNS:
+    Description: Application Load Balancer DNS Name
+    Value: !GetAtt ApplicationLoadBalancer.DNSName
+
+    Export:
+      Name: !Sub "${ProjectName}-alb-dns"
+
+
+  ApplicationLoadBalancerFullName:
+    Description: Application Load Balancer Full Name for CloudWatch metrics
+    Value: !GetAtt ApplicationLoadBalancer.LoadBalancerFullName
+
+    Export:
+      Name: !Sub "${ProjectName}-alb-full-name"
+
+
+  BackendTargetGroupArn:
+    Description: Backend Target Group ARN
+    Value: !Ref BackendTargetGroup
+
+    Export:
+      Name: !Sub "${ProjectName}-backend-tg-arn"
+
+
+  BackendTargetGroupFullName:
+    Description: Backend Target Group Full Name for CloudWatch metrics
+    Value: !GetAtt BackendTargetGroup.TargetGroupFullName
+
+    Export:
+      Name: !Sub "${ProjectName}-backend-tg-full-name"
+
+
+  BackendTaskDefinitionArn:
+    Description: FastAPI backend ECS Task Definition ARN
+    Value: !Ref BackendTaskDefinition
+
+    Export:
+      Name: !Sub "${ProjectName}-backend-task-definition-arn"
+
+
+  BackendECSServiceName:
+    Description: FastAPI Backend ECS Service Name
+    Value: !GetAtt BackendECSService.Name
+
+    Export:
+      Name: !Sub "${ProjectName}-backend-service-name"

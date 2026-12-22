@@ -1,0 +1,622 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >
+  FSANZ Regulatory Assistant - Core Network Infrastructure.
+  Creates VPC, public subnets, private application subnets,
+  private database subnets, Internet Gateway, NAT Gateway,
+  route tables and subnet associations.
+
+# ============================================================
+# PARAMETERS
+# ============================================================
+
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: fsanz
+    Description: Project prefix used for AWS resource naming.
+
+  VpcCIDR:
+    Type: String
+    Default: 10.0.0.0/16
+    Description: CIDR block for the FSANZ VPC.
+
+  PublicSubnet1CIDR:
+    Type: String
+    Default: 10.0.1.0/24
+    Description: CIDR block for Public Subnet 1.
+
+  PublicSubnet2CIDR:
+    Type: String
+    Default: 10.0.2.0/24
+    Description: CIDR block for Public Subnet 2.
+
+  PrivateAppSubnet1CIDR:
+    Type: String
+    Default: 10.0.11.0/24
+    Description: CIDR block for Private Application Subnet 1.
+
+  PrivateAppSubnet2CIDR:
+    Type: String
+    Default: 10.0.12.0/24
+    Description: CIDR block for Private Application Subnet 2.
+
+  PrivateDBSubnet1CIDR:
+    Type: String
+    Default: 10.0.21.0/24
+    Description: CIDR block for Private Database Subnet 1.
+
+  PrivateDBSubnet2CIDR:
+    Type: String
+    Default: 10.0.22.0/24
+    Description: CIDR block for Private Database Subnet 2.
+
+
+# ============================================================
+# RESOURCES
+# ============================================================
+
+Resources:
+
+  # ==========================================================
+  # VPC
+  # ==========================================================
+
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCIDR
+
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-vpc"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Network
+
+
+  # ==========================================================
+  # INTERNET GATEWAY
+  # ==========================================================
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-igw"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Network
+
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+
+  # ==========================================================
+  # PUBLIC SUBNETS
+  #
+  # Application Load Balancer and NAT Gateway will use these.
+  # ==========================================================
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+
+      AvailabilityZone: !Select
+        - 0
+        - !GetAZs ""
+
+      CidrBlock: !Ref PublicSubnet1CIDR
+
+      MapPublicIpOnLaunch: true
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-public-subnet-1"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Network
+
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+
+      AvailabilityZone: !Select
+        - 1
+        - !GetAZs ""
+
+      CidrBlock: !Ref PublicSubnet2CIDR
+
+      MapPublicIpOnLaunch: true
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-public-subnet-2"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Network
+
+
+  # ==========================================================
+  # PRIVATE APPLICATION SUBNETS
+  #
+  # ECS / Fargate will run inside these subnets.
+  # ==========================================================
+
+  PrivateAppSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+
+      AvailabilityZone: !Select
+        - 0
+        - !GetAZs ""
+
+      CidrBlock: !Ref PrivateAppSubnet1CIDR
+
+      MapPublicIpOnLaunch: false
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-private-app-subnet-1"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Network
+
+
+  PrivateAppSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+
+      AvailabilityZone: !Select
+        - 1
+        - !GetAZs ""
+
+      CidrBlock: !Ref PrivateAppSubnet2CIDR
+
+      MapPublicIpOnLaunch: false
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-private-app-subnet-2"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Network
+
+
+  # ==========================================================
+  # PRIVATE DATABASE SUBNETS
+  #
+  # RDS PostgreSQL will use these subnets.
+  # No direct internet route will be configured.
+  # ==========================================================
+
+  PrivateDBSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+
+      AvailabilityZone: !Select
+        - 0
+        - !GetAZs ""
+
+      CidrBlock: !Ref PrivateDBSubnet1CIDR
+
+      MapPublicIpOnLaunch: false
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-private-db-subnet-1"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Network
+
+
+  PrivateDBSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+
+      AvailabilityZone: !Select
+        - 1
+        - !GetAZs ""
+
+      CidrBlock: !Ref PrivateDBSubnet2CIDR
+
+      MapPublicIpOnLaunch: false
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-private-db-subnet-2"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Network
+
+
+  # ==========================================================
+  # PUBLIC ROUTE TABLE
+  #
+  # Public Subnets:
+  #
+  # 0.0.0.0/0 -> Internet Gateway
+  # ==========================================================
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-public-rt"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Network
+
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+
+      DestinationCidrBlock: 0.0.0.0/0
+
+      GatewayId: !Ref InternetGateway
+
+
+  PublicSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+
+  PublicSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+
+  # ==========================================================
+  # NAT GATEWAY
+  #
+  # One NAT Gateway is used to reduce project cost.
+  #
+  # It allows ECS tasks in private application subnets
+  # to make outbound connections.
+  #
+  # Example:
+  # ECS -> NAT -> Internet -> Pinecone
+  # ==========================================================
+
+  NatGatewayEIP:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-nat-eip"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      AllocationId: !GetAtt NatGatewayEIP.AllocationId
+
+      SubnetId: !Ref PublicSubnet1
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-nat-gateway"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Network
+
+
+  # ==========================================================
+  # PRIVATE APPLICATION ROUTE TABLE
+  #
+  # ECS/Fargate private subnets:
+  #
+  # 0.0.0.0/0 -> NAT Gateway
+  # ==========================================================
+
+  PrivateAppRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-private-app-rt"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Network
+
+
+  PrivateAppDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateAppRouteTable
+
+      DestinationCidrBlock: 0.0.0.0/0
+
+      NatGatewayId: !Ref NatGateway
+
+
+  PrivateAppSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateAppSubnet1
+      RouteTableId: !Ref PrivateAppRouteTable
+
+
+  PrivateAppSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateAppSubnet2
+      RouteTableId: !Ref PrivateAppRouteTable
+
+
+  # ==========================================================
+  # PRIVATE DATABASE ROUTE TABLE
+  #
+  # There is intentionally NO:
+  #
+  # 0.0.0.0/0 -> Internet Gateway
+  #
+  # and NO:
+  #
+  # 0.0.0.0/0 -> NAT Gateway
+  #
+  # RDS remains isolated from the Internet.
+  #
+  # VPC local routing is automatically provided by AWS.
+  # ==========================================================
+
+  PrivateDBRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-private-db-rt"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Network
+
+
+  PrivateDBSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateDBSubnet1
+      RouteTableId: !Ref PrivateDBRouteTable
+
+
+  PrivateDBSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateDBSubnet2
+      RouteTableId: !Ref PrivateDBRouteTable
+
+
+# ============================================================
+# OUTPUTS
+#
+# These values will be used by future templates such as:
+#
+# backend.yaml
+# database.yaml
+# security.yaml
+# ============================================================
+
+Outputs:
+
+  VpcId:
+    Description: FSANZ VPC ID
+    Value: !Ref VPC
+    Export:
+      Name: !Sub "${ProjectName}-vpc-id"
+
+
+  PublicSubnet1Id:
+    Description: Public Subnet 1 ID
+    Value: !Ref PublicSubnet1
+    Export:
+      Name: !Sub "${ProjectName}-public-subnet-1-id"
+
+
+  PublicSubnet2Id:
+    Description: Public Subnet 2 ID
+    Value: !Ref PublicSubnet2
+    Export:
+      Name: !Sub "${ProjectName}-public-subnet-2-id"
+
+
+  PrivateAppSubnet1Id:
+    Description: Private Application Subnet 1 ID
+    Value: !Ref PrivateAppSubnet1
+    Export:
+      Name: !Sub "${ProjectName}-private-app-subnet-1-id"
+
+
+  PrivateAppSubnet2Id:
+    Description: Private Application Subnet 2 ID
+    Value: !Ref PrivateAppSubnet2
+    Export:
+      Name: !Sub "${ProjectName}-private-app-subnet-2-id"
+
+
+  PrivateDBSubnet1Id:
+    Description: Private Database Subnet 1 ID
+    Value: !Ref PrivateDBSubnet1
+    Export:
+      Name: !Sub "${ProjectName}-private-db-subnet-1-id"
+
+
+  PrivateDBSubnet2Id:
+    Description: Private Database Subnet 2 ID
+    Value: !Ref PrivateDBSubnet2
+    Export:
+      Name: !Sub "${ProjectName}-private-db-subnet-2-id"
+
+
+  InternetGatewayId:
+    Description: Internet Gateway ID
+    Value: !Ref InternetGateway
+
+
+  NatGatewayId:
+    Description: NAT Gateway ID
+    Value: !Ref NatGateway
+
+
+  PublicRouteTableId:
+    Description: Public Route Table ID
+    Value: !Ref PublicRouteTable
+
+
+  PrivateAppRouteTableId:
+    Description: Private Application Route Table ID
+    Value: !Ref PrivateAppRouteTable
+
+
+  PrivateDBRouteTableId:
+    Description: Private Database Route Table ID
+    Value: !Ref PrivateDBRouteTable

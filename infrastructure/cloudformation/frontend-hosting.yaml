@@ -1,0 +1,384 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >
+  FSANZ Regulatory Assistant - Frontend Hosting Infrastructure.
+  Creates a private S3 bucket and CloudFront distribution
+  for hosting the React frontend application.
+  CloudFront serves the React frontend from S3 and forwards
+  /api/* requests to the backend Application Load Balancer.
+
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: fsanz
+    Description: Project prefix used for AWS resource naming.
+
+
+Resources:
+
+  # ==========================================================
+  # FRONTEND S3 BUCKET
+  # ==========================================================
+
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+
+      BucketName: !Sub "${ProjectName}-frontend-${AWS::AccountId}"
+
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+      VersioningConfiguration:
+        Status: Enabled
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-frontend"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Frontend
+
+
+  # ==========================================================
+  # CLOUDFRONT ORIGIN ACCESS CONTROL
+  #
+  # Allows CloudFront to securely access the private
+  # frontend S3 bucket.
+  # ==========================================================
+
+  FrontendOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+
+      OriginAccessControlConfig:
+
+        Name: !Sub "${ProjectName}-frontend-oac"
+
+        Description: >
+          Origin Access Control for the FSANZ frontend S3 bucket.
+
+        OriginAccessControlOriginType: s3
+
+        SigningBehavior: always
+
+        SigningProtocol: sigv4
+
+
+  # ==========================================================
+  # CLOUDFRONT FUNCTION
+  #
+  # Supports React client-side routing without using global
+  # 403/404 custom error responses.
+  #
+  # API requests are left untouched.
+  # Static files containing an extension are also untouched.
+  # ==========================================================
+
+  FrontendSpaRewriteFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+
+      Name: !Sub "${ProjectName}-frontend-spa-rewrite"
+
+      AutoPublish: true
+
+      FunctionConfig:
+        Comment: React SPA route rewrite for FSANZ frontend
+        Runtime: cloudfront-js-2.0
+
+      FunctionCode: |
+        function handler(event) {
+            var request = event.request;
+            var uri = request.uri;
+
+            // Do not rewrite backend API requests.
+            if (uri === '/api' || uri.startsWith('/api/')) {
+                return request;
+            }
+
+            // Do not rewrite requests for static files.
+            if (uri.includes('.')) {
+                return request;
+            }
+
+            // Let React Router handle frontend routes.
+            request.uri = '/index.html';
+
+            return request;
+        }
+
+
+  # ==========================================================
+  # CLOUDFRONT DISTRIBUTION
+  #
+  # /*       -> private S3 frontend
+  # /api/*   -> backend ALB
+  # ==========================================================
+
+  FrontendCloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+
+      DistributionConfig:
+
+        Enabled: true
+
+        Comment: !Sub "${ProjectName} frontend and backend distribution"
+
+        DefaultRootObject: index.html
+
+        HttpVersion: http2
+
+        PriceClass: PriceClass_All
+
+
+        # ======================================================
+        # ORIGINS
+        # ======================================================
+
+        Origins:
+
+          # ----------------------------------------------------
+          # React frontend - private S3
+          # ----------------------------------------------------
+
+          - Id: FrontendS3Origin
+
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+
+            OriginAccessControlId: !GetAtt FrontendOriginAccessControl.Id
+
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+
+
+          # ----------------------------------------------------
+          # FastAPI backend - Application Load Balancer
+          #
+          # ALB DNS name is exported by backend.yaml.
+          #
+          # http-only is temporary while the ALB listener uses
+          # HTTP port 80 during project integration testing.
+          # This should be changed to HTTPS for final deployment.
+          # ----------------------------------------------------
+
+          - Id: BackendALBOrigin
+
+            DomainName:
+              Fn::ImportValue: fsanz-alb-dns
+
+            CustomOriginConfig:
+
+              HTTPPort: 80
+
+              HTTPSPort: 443
+
+              OriginProtocolPolicy: http-only
+
+
+        # ======================================================
+        # DEFAULT FRONTEND BEHAVIOUR
+        #
+        # All requests except explicit API paths use S3.
+        # ======================================================
+
+        DefaultCacheBehavior:
+
+          TargetOriginId: FrontendS3Origin
+
+          ViewerProtocolPolicy: redirect-to-https
+
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+
+          CachedMethods:
+            - GET
+            - HEAD
+
+          Compress: true
+
+          ForwardedValues:
+
+            QueryString: false
+
+            Cookies:
+              Forward: none
+
+
+          FunctionAssociations:
+
+            - EventType: viewer-request
+
+              FunctionARN: !GetAtt FrontendSpaRewriteFunction.FunctionARN
+
+
+        # ======================================================
+        # BACKEND API BEHAVIOUR
+        #
+        # /api/* requests are sent to ALB instead of S3.
+        #
+        # API responses are not cached.
+        # Authorization and request metadata are forwarded.
+        # ======================================================
+
+        CacheBehaviors:
+
+          - PathPattern: "/api/*"
+
+            TargetOriginId: BackendALBOrigin
+
+            ViewerProtocolPolicy: redirect-to-https
+
+            AllowedMethods:
+              - GET
+              - HEAD
+              - OPTIONS
+              - PUT
+              - POST
+              - PATCH
+              - DELETE
+
+            CachedMethods:
+              - GET
+              - HEAD
+
+            Compress: true
+
+            MinTTL: 0
+
+            DefaultTTL: 0
+
+            MaxTTL: 0
+
+            ForwardedValues:
+
+              QueryString: true
+
+              Cookies:
+                Forward: all
+
+              Headers:
+                - Authorization
+                - Content-Type
+                - Origin
+                - Accept
+                - Access-Control-Request-Headers
+                - Access-Control-Request-Method
+
+
+      Tags:
+
+        - Key: Name
+          Value: !Sub "${ProjectName}-frontend-cloudfront"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Frontend
+
+
+  # ==========================================================
+  # FRONTEND S3 BUCKET POLICY
+  #
+  # Only this CloudFront distribution can read frontend files.
+  # ==========================================================
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+
+      Bucket: !Ref FrontendBucket
+
+      PolicyDocument:
+
+        Version: "2012-10-17"
+
+        Statement:
+
+          - Sid: AllowCloudFrontServicePrincipal
+
+            Effect: Allow
+
+            Principal:
+              Service: cloudfront.amazonaws.com
+
+            Action:
+              - s3:GetObject
+
+            Resource:
+              !Sub "arn:${AWS::Partition}:s3:::${FrontendBucket}/*"
+
+            Condition:
+
+              StringEquals:
+
+                AWS:SourceArn:
+                  !Sub
+                    - "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${DistributionId}"
+                    - DistributionId: !Ref FrontendCloudFrontDistribution
+
+
+# ============================================================
+# OUTPUTS
+# ============================================================
+
+Outputs:
+
+  FrontendBucketName:
+    Description: S3 bucket used to store the React frontend build files
+    Value: !Ref FrontendBucket
+
+    Export:
+      Name: !Sub "${ProjectName}-frontend-bucket-name"
+
+
+  FrontendBucketArn:
+    Description: ARN of the frontend S3 bucket
+    Value: !GetAtt FrontendBucket.Arn
+
+    Export:
+      Name: !Sub "${ProjectName}-frontend-bucket-arn"
+
+
+  FrontendCloudFrontDistributionId:
+    Description: CloudFront Distribution ID
+    Value: !Ref FrontendCloudFrontDistribution
+
+    Export:
+      Name: !Sub "${ProjectName}-frontend-cloudfront-id"
+
+
+  FrontendCloudFrontDomainName:
+    Description: CloudFront public domain for the React frontend
+    Value: !GetAtt FrontendCloudFrontDistribution.DomainName
+
+    Export:
+      Name: !Sub "${ProjectName}-frontend-cloudfront-domain"

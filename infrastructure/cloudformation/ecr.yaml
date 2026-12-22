@@ -1,0 +1,93 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >
+  FSANZ Regulatory Assistant - ECR Infrastructure.
+  Creates the Amazon ECR repository used to store
+  backend container images for ECS/Fargate deployment.
+
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: fsanz
+    Description: Project prefix used for AWS resource naming.
+
+Resources:
+
+  # ==========================================================
+  # BACKEND ECR REPOSITORY
+  # ==========================================================
+
+  BackendECRRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+
+      RepositoryName: !Sub "${ProjectName}-backend"
+
+      ImageScanningConfiguration:
+        ScanOnPush: true
+
+      ImageTagMutability: MUTABLE
+
+      EncryptionConfiguration:
+        EncryptionType: AES256
+
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {
+            "rules": [
+              {
+                "rulePriority": 1,
+                "description": "Keep only the latest 10 images",
+                "selection": {
+                  "tagStatus": "any",
+                  "countType": "imageCountMoreThan",
+                  "countNumber": 10
+                },
+                "action": {
+                  "type": "expire"
+                }
+              }
+            ]
+          }
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-backend-ecr"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: ContainerRegistry
+
+
+# ============================================================
+# OUTPUTS
+# ============================================================
+
+Outputs:
+
+  BackendECRRepositoryName:
+    Description: Backend ECR Repository Name
+    Value: !Ref BackendECRRepository
+    Export:
+      Name: !Sub "${ProjectName}-backend-ecr-name"
+
+  BackendECRRepositoryArn:
+    Description: Backend ECR Repository ARN
+    Value: !GetAtt BackendECRRepository.Arn
+    Export:
+      Name: !Sub "${ProjectName}-backend-ecr-arn"
+
+  BackendECRRepositoryUri:
+    Description: Backend ECR Repository URI
+    Value: !GetAtt BackendECRRepository.RepositoryUri
+    Export:
+      Name: !Sub "${ProjectName}-backend-ecr-uri"

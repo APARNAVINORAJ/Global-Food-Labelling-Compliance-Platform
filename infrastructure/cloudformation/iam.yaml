@@ -1,0 +1,225 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >
+  FSANZ Regulatory Assistant - ECS IAM Infrastructure.
+  Creates the ECS task execution role and application task role
+  required for Fargate backend workloads.
+
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: fsanz
+    Description: Project prefix used for AWS resource naming.
+
+
+  PineconeSecretArn:
+    Type: String
+    Description: >
+      ARN of the AWS Secrets Manager secret containing
+      the PINECONE_API_KEY used by the backend ECS task.
+
+
+Resources:
+
+  ECSTaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+
+      RoleName: !Sub "rmit-workload-${ProjectName}-ecs-execution-role"
+
+      PermissionsBoundary: !Sub "arn:aws:iam::${AWS::AccountId}:policy/your-permissions-boundary"
+
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+
+        Statement:
+          - Effect: Allow
+
+            Principal:
+              Service:
+                - ecs-tasks.amazonaws.com
+
+            Action:
+              - sts:AssumeRole
+
+
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+
+      Policies:
+
+        - PolicyName: !Sub "${ProjectName}-pinecone-secret-access"
+
+          PolicyDocument:
+            Version: "2012-10-17"
+
+            Statement:
+              - Effect: Allow
+
+                Action:
+                  - secretsmanager:GetSecretValue
+
+                Resource:
+                  - !Ref PineconeSecretArn
+
+
+      Tags:
+        - Key: Name
+          Value: !Sub "rmit-workload-${ProjectName}-ecs-execution-role"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: IAM
+
+
+  ECSTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+
+      RoleName: !Sub "rmit-workload-${ProjectName}-ecs-task-role"
+
+      PermissionsBoundary: !Sub "arn:aws:iam::${AWS::AccountId}:policy/your-permissions-boundary"
+
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+
+        Statement:
+          - Effect: Allow
+
+            Principal:
+              Service:
+                - ecs-tasks.amazonaws.com
+
+            Action:
+              - sts:AssumeRole
+
+
+      Policies:
+
+        - PolicyName: !Sub "${ProjectName}-bedrock-access"
+
+          PolicyDocument:
+            Version: "2012-10-17"
+
+            Statement:
+              - Effect: Allow
+
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+
+                Resource: "*"
+
+
+        - PolicyName: !Sub "${ProjectName}-database-secret-access"
+
+          PolicyDocument:
+            Version: "2012-10-17"
+
+            Statement:
+              - Effect: Allow
+
+                Action:
+                  - secretsmanager:GetSecretValue
+
+                Resource:
+                  Fn::ImportValue: fsanz-db-master-secret-arn
+
+
+        - PolicyName: !Sub "${ProjectName}-s3-access"
+
+          PolicyDocument:
+            Version: "2012-10-17"
+
+            Statement:
+
+              - Effect: Allow
+
+                Action:
+                  - s3:ListBucket
+
+                Resource:
+                  Fn::ImportValue: fsanz-app-data-bucket-arn
+
+
+              - Effect: Allow
+
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+
+                Resource:
+                  Fn::Sub:
+                    - "${BucketArn}/*"
+                    - BucketArn:
+                        Fn::ImportValue: fsanz-app-data-bucket-arn
+
+
+        # ======================================================
+        # COGNITO USER PROVISIONING
+        #
+        # Used by the FastAPI backend after an administrator
+        # approves an access request.
+        # ======================================================
+
+        - PolicyName: !Sub "${ProjectName}-cognito-user-management"
+
+          PolicyDocument:
+            Version: "2012-10-17"
+
+            Statement:
+              - Effect: Allow
+
+                Action:
+                  - cognito-idp:AdminCreateUser
+                  - cognito-idp:AdminAddUserToGroup
+                  - cognito-idp:AdminGetUser
+
+                Resource:
+                  Fn::ImportValue:
+                    !Sub "${ProjectName}-user-pool-arn"
+
+
+      Tags:
+        - Key: Name
+          Value: !Sub "rmit-workload-${ProjectName}-ecs-task-role"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: IAM
+
+
+Outputs:
+
+  ECSTaskExecutionRoleArn:
+    Description: ECS Task Execution Role ARN
+    Value: !GetAtt ECSTaskExecutionRole.Arn
+
+    Export:
+      Name: !Sub "${ProjectName}-ecs-execution-role-arn"
+
+
+  ECSTaskRoleArn:
+    Description: ECS Application Task Role ARN
+    Value: !GetAtt ECSTaskRole.Arn
+
+    Export:
+      Name: !Sub "${ProjectName}-ecs-task-role-arn"

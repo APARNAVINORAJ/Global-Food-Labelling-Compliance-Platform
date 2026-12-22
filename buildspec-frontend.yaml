@@ -1,0 +1,95 @@
+version: 0.2
+
+phases:
+
+  # ==========================================================
+  # INSTALL
+  # ==========================================================
+
+  install:
+    runtime-versions:
+      nodejs: 20
+
+    commands:
+      - echo Installing frontend dependencies...
+      - cd frontend
+      - npm ci
+
+
+  # ==========================================================
+  # PRE-BUILD
+  # ==========================================================
+
+  pre_build:
+    commands:
+
+      - echo Validating frontend deployment configuration...
+
+      - |
+        : "${VITE_API_URL:?VITE_API_URL is required}"
+        : "${VITE_COGNITO_REGION:?VITE_COGNITO_REGION is required}"
+        : "${VITE_COGNITO_USER_POOL_ID:?VITE_COGNITO_USER_POOL_ID is required}"
+        : "${VITE_COGNITO_CLIENT_ID:?VITE_COGNITO_CLIENT_ID is required}"
+        : "${FRONTEND_BUCKET_NAME:?FRONTEND_BUCKET_NAME is required}"
+        : "${CLOUDFRONT_DISTRIBUTION_ID:?CLOUDFRONT_DISTRIBUTION_ID is required}"
+
+      - echo Frontend configuration validated successfully.
+
+
+  # ==========================================================
+  # BUILD
+  #
+  # npm run build already performs:
+  # tsc -b && vite build
+  # ==========================================================
+
+  build:
+    commands:
+
+      - echo Building React application...
+
+      - npm run build
+
+      - echo Frontend build completed successfully.
+
+
+  # ==========================================================
+  # DEPLOY
+  # ==========================================================
+
+  post_build:
+    commands:
+
+      - echo Deploying frontend to S3...
+
+      - aws s3 sync dist/ "s3://$FRONTEND_BUCKET_NAME" --delete
+
+
+      - echo Creating CloudFront cache invalidation...
+
+      - |
+        INVALIDATION_ID=$(aws cloudfront create-invalidation \
+          --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" \
+          --paths "/*" \
+          --query "Invalidation.Id" \
+          --output text)
+
+        if [ -z "$INVALIDATION_ID" ] || \
+           [ "$INVALIDATION_ID" = "None" ]; then
+
+          echo "Failed to create CloudFront invalidation."
+          exit 1
+
+        fi
+
+        echo "CloudFront invalidation created: $INVALIDATION_ID"
+
+
+      - echo Waiting for CloudFront invalidation to complete...
+
+      - |
+        aws cloudfront wait invalidation-completed \
+          --distribution-id "$CLOUDFRONT_DISTRIBUTION_ID" \
+          --id "$INVALIDATION_ID"
+
+      - echo Frontend deployment completed successfully.

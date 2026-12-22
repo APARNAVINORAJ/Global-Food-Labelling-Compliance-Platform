@@ -1,0 +1,604 @@
+version: 0.2
+
+env:
+  shell: bash
+
+phases:
+
+  # ==========================================================
+  # INSTALL / ENVIRONMENT CHECK
+  # ==========================================================
+
+  install:
+    commands:
+
+      - echo "Checking infrastructure deployment environment..."
+
+      - aws --version
+      - git --version
+      - docker --version
+
+
+  # ==========================================================
+  # PRE-BUILD
+  #
+  # The infrastructure pipeline uses CODEBUILD_CLONE_REF,
+  # therefore full Git history/metadata is available here.
+  # ==========================================================
+
+  pre_build:
+    commands:
+
+      - |
+        set -Eeuo pipefail
+
+        echo "Verifying Git repository..."
+
+        git rev-parse --is-inside-work-tree
+
+        CURRENT_COMMIT="$(git rev-parse HEAD)"
+
+        echo "Current deployment commit:"
+        echo "$CURRENT_COMMIT"
+
+
+  # ==========================================================
+  # BUILD / DEPLOYMENT COORDINATOR
+  # ==========================================================
+
+  build:
+    commands:
+
+      - |
+        set -Eeuo pipefail
+
+
+        # ======================================================
+        # CONFIGURATION
+        # ======================================================
+
+        PROJECT_NAME="${PROJECT_NAME:-fsanz}"
+        AWS_REGION="${AWS_REGION:-ap-southeast-2}"
+
+        BACKEND_PIPELINE_NAME="${PROJECT_NAME}-backend-pipeline"
+        FRONTEND_PIPELINE_NAME="${PROJECT_NAME}-frontend-pipeline"
+
+        DEPLOYMENT_STATE_PARAMETER="${DEPLOYMENT_STATE_PARAMETER:-/${PROJECT_NAME}/deployment/last-successful-commit}"
+
+        CURRENT_COMMIT="$(git rev-parse HEAD)"
+
+
+        echo
+        echo "============================================================"
+        echo "FSANZ DEPLOYMENT COORDINATOR"
+        echo "============================================================"
+        echo
+        echo "Current commit: $CURRENT_COMMIT"
+        echo
+
+
+        # ======================================================
+        # WAIT FOR EXACT PIPELINE EXECUTION
+        # ======================================================
+
+        wait_for_pipeline() {
+
+            local pipeline_name="$1"
+            local execution_id="$2"
+
+            echo
+            echo "Waiting for pipeline:"
+            echo "$pipeline_name"
+            echo
+            echo "Execution ID:"
+            echo "$execution_id"
+            echo
+
+
+            local status=""
+
+
+            for attempt in $(seq 1 180); do
+
+                status=$(aws codepipeline get-pipeline-execution \
+                    --pipeline-name "$pipeline_name" \
+                    --pipeline-execution-id "$execution_id" \
+                    --region "$AWS_REGION" \
+                    --query "pipelineExecution.status" \
+                    --output text 2>/dev/null || true)
+
+
+                case "$status" in
+
+                    Succeeded)
+
+                        echo "$pipeline_name completed successfully."
+                        return 0
+                        ;;
+
+
+                    Failed|Stopped|Superseded)
+
+                        echo "ERROR: $pipeline_name finished with status: $status"
+                        return 1
+                        ;;
+
+
+                    InProgress|Stopping)
+
+                        echo "$pipeline_name is still running..."
+                        ;;
+
+
+                    *)
+
+                        echo "Waiting for pipeline execution to appear..."
+                        ;;
+
+                esac
+
+
+                sleep 10
+
+            done
+
+
+            echo "ERROR: Timed out waiting for $pipeline_name."
+            return 1
+
+        }
+
+
+        # ======================================================
+        # START APPLICATION PIPELINE AT EXACT COMMIT
+        # ======================================================
+
+        start_pipeline_for_commit() {
+
+            local pipeline_name="$1"
+            local commit_sha="$2"
+
+            aws codepipeline start-pipeline-execution \
+                --name "$pipeline_name" \
+                --region "$AWS_REGION" \
+                --source-revisions \
+                    "actionName=GitHubSource,revisionType=COMMIT_ID,revisionValue=${commit_sha}" \
+                --query pipelineExecutionId \
+                --output text
+
+        }
+
+
+        # ======================================================
+        # GET LAST SUCCESSFULLY DEPLOYED COMMIT
+        # ======================================================
+
+        echo "Reading last successful deployment commit..."
+
+
+        LAST_SUCCESSFUL_COMMIT=$(aws ssm get-parameter \
+            --name "$DEPLOYMENT_STATE_PARAMETER" \
+            --region "$AWS_REGION" \
+            --query "Parameter.Value" \
+            --output text 2>/dev/null || true)
+
+
+        FORCE_ALL=false
+
+
+        # ======================================================
+        # FIRST DEPLOYMENT
+        #
+        # No SSM deployment checkpoint exists yet.
+        # ======================================================
+
+        if [ -z "$LAST_SUCCESSFUL_COMMIT" ] || \
+           [ "$LAST_SUCCESSFUL_COMMIT" = "None" ]; then
+
+            echo
+            echo "No previous successful deployment found."
+            echo "Treating this as the first deployment."
+            echo
+
+            FORCE_ALL=true
+
+        else
+
+            echo "Last successful commit:"
+            echo "$LAST_SUCCESSFUL_COMMIT"
+
+        fi
+
+
+        # ======================================================
+        # VERIFY PREVIOUS COMMIT EXISTS IN GIT HISTORY
+        # ======================================================
+
+        if [ "$FORCE_ALL" = false ]; then
+
+            if ! git cat-file \
+                -e "${LAST_SUCCESSFUL_COMMIT}^{commit}" \
+                2>/dev/null; then
+
+                echo
+                echo "Previous deployment commit is not available."
+                echo "Forcing complete deployment."
+                echo
+
+                FORCE_ALL=true
+
+            fi
+
+        fi
+
+
+        # ======================================================
+        # VERIFY NORMAL MAIN-BRANCH HISTORY
+        #
+        # If history changed unexpectedly / force push occurred,
+        # deploy everything instead of risking skipped changes.
+        # ======================================================
+
+        if [ "$FORCE_ALL" = false ]; then
+
+            if ! git merge-base \
+                --is-ancestor \
+                "$LAST_SUCCESSFUL_COMMIT" \
+                "$CURRENT_COMMIT"; then
+
+                echo
+                echo "Previous deployment commit is not an ancestor"
+                echo "of the current commit."
+                echo
+                echo "Forcing complete deployment."
+                echo
+
+                FORCE_ALL=true
+
+            fi
+
+        fi
+
+
+        # ======================================================
+        # DETERMINE CHANGED FILES
+        # ======================================================
+
+        if [ "$FORCE_ALL" = true ]; then
+
+            CHANGED_FILES=""
+
+        else
+
+            CHANGED_FILES=$(git diff \
+                --name-only \
+                "$LAST_SUCCESSFUL_COMMIT" \
+                "$CURRENT_COMMIT")
+
+        fi
+
+
+        echo
+        echo "============================================================"
+        echo "CHANGED FILES"
+        echo "============================================================"
+        echo
+
+
+        if [ "$FORCE_ALL" = true ]; then
+
+            echo "Complete deployment required."
+
+        elif [ -z "$CHANGED_FILES" ]; then
+
+            echo "No changed files found."
+
+        else
+
+            echo "$CHANGED_FILES"
+
+        fi
+
+
+        # ======================================================
+        # CHANGE FLAGS
+        # ======================================================
+
+        INFRA_CHANGED=false
+        BACKEND_CHANGED=false
+        FRONTEND_CHANGED=false
+
+
+        # ======================================================
+        # FIRST DEPLOYMENT / UNSAFE HISTORY
+        #
+        # Deploy everything.
+        # ======================================================
+
+        if [ "$FORCE_ALL" = true ]; then
+
+            INFRA_CHANGED=true
+            BACKEND_CHANGED=true
+            FRONTEND_CHANGED=true
+
+        else
+
+
+            # --------------------------------------------------
+            # INFRASTRUCTURE
+            # --------------------------------------------------
+
+            if printf '%s\n' "$CHANGED_FILES" |
+                grep -Eq \
+                '^(infrastructure/|buildspec-infrastructure\.yaml$)'; then
+
+                INFRA_CHANGED=true
+
+            fi
+
+
+            # --------------------------------------------------
+            # BACKEND
+            # --------------------------------------------------
+
+            if printf '%s\n' "$CHANGED_FILES" |
+                grep -Eq \
+                '^(backend/|buildspec-backend\.yaml$)'; then
+
+                BACKEND_CHANGED=true
+
+            fi
+
+
+            # --------------------------------------------------
+            # FRONTEND
+            # --------------------------------------------------
+
+            if printf '%s\n' "$CHANGED_FILES" |
+                grep -Eq \
+                '^(frontend/|buildspec-frontend\.yaml$)'; then
+
+                FRONTEND_CHANGED=true
+
+            fi
+
+        fi
+
+
+        # ======================================================
+        # CHECK APPLICATION PIPELINE STATE
+        # ======================================================
+
+        if aws codepipeline get-pipeline \
+            --name "$BACKEND_PIPELINE_NAME" \
+            --region "$AWS_REGION" \
+            >/dev/null 2>&1; then
+
+            BACKEND_PIPELINE_EXISTS=true
+
+        else
+
+            BACKEND_PIPELINE_EXISTS=false
+
+        fi
+
+
+        if aws codepipeline get-pipeline \
+            --name "$FRONTEND_PIPELINE_NAME" \
+            --region "$AWS_REGION" \
+            >/dev/null 2>&1; then
+
+            FRONTEND_PIPELINE_EXISTS=true
+
+        else
+
+            FRONTEND_PIPELINE_EXISTS=false
+
+        fi
+
+
+        # ======================================================
+        # FIRST DEPLOYMENT OR PARTIAL-FIRST-DEPLOYMENT RECOVERY
+        #
+        # deploy.sh owns application pipeline creation and
+        # backend → frontend sequencing in this situation.
+        # ======================================================
+
+        BOOTSTRAP_OR_RECOVERY=false
+
+
+        if [ "$BACKEND_PIPELINE_EXISTS" = false ] || \
+           [ "$FRONTEND_PIPELINE_EXISTS" = false ]; then
+
+            BOOTSTRAP_OR_RECOVERY=true
+
+            INFRA_CHANGED=true
+            BACKEND_CHANGED=true
+            FRONTEND_CHANGED=true
+
+        fi
+
+
+        # ======================================================
+        # DEPLOYMENT PLAN
+        # ======================================================
+
+        echo
+        echo "============================================================"
+        echo "DEPLOYMENT PLAN"
+        echo "============================================================"
+        echo
+        echo "Infrastructure changed : $INFRA_CHANGED"
+        echo "Backend changed        : $BACKEND_CHANGED"
+        echo "Frontend changed       : $FRONTEND_CHANGED"
+        echo
+        echo "Backend pipeline exists : $BACKEND_PIPELINE_EXISTS"
+        echo "Frontend pipeline exists: $FRONTEND_PIPELINE_EXISTS"
+        echo
+        echo "Bootstrap / recovery    : $BOOTSTRAP_OR_RECOVERY"
+        echo
+
+
+        # ======================================================
+        # STEP 1
+        # INFRASTRUCTURE ALWAYS GOES FIRST
+        # ======================================================
+
+        if [ "$INFRA_CHANGED" = true ]; then
+
+            echo
+            echo "============================================================"
+            echo "DEPLOYING INFRASTRUCTURE"
+            echo "============================================================"
+            echo
+
+            chmod +x infrastructure/deploy.sh
+
+            bash infrastructure/deploy.sh
+
+            echo
+            echo "Infrastructure deployment completed."
+            echo
+
+        else
+
+            echo "No infrastructure deployment required."
+
+        fi
+
+
+        # ======================================================
+        # FIRST DEPLOYMENT / RECOVERY
+        #
+        # deploy.sh already:
+        #
+        #   creates/recovers backend pipeline
+        #   waits for backend
+        #   creates frontend pipeline
+        #   waits for frontend
+        #
+        # Therefore do NOT trigger them again here.
+        # ======================================================
+
+        if [ "$BOOTSTRAP_OR_RECOVERY" = true ]; then
+
+            echo
+            echo "Bootstrap/recovery deployment completed by deploy.sh."
+            echo "Skipping additional application pipeline executions."
+            echo
+
+
+        else
+
+
+            # ==================================================
+            # STEP 2
+            # BACKEND
+            # ==================================================
+
+            if [ "$BACKEND_CHANGED" = true ]; then
+
+                echo
+                echo "============================================================"
+                echo "STARTING BACKEND PIPELINE"
+                echo "============================================================"
+                echo
+
+
+                BACKEND_EXECUTION_ID=$(start_pipeline_for_commit \
+                    "$BACKEND_PIPELINE_NAME" \
+                    "$CURRENT_COMMIT")
+
+
+                echo "Backend execution ID:"
+                echo "$BACKEND_EXECUTION_ID"
+
+
+                wait_for_pipeline \
+                    "$BACKEND_PIPELINE_NAME" \
+                    "$BACKEND_EXECUTION_ID"
+
+
+            else
+
+                echo "No backend deployment required."
+
+            fi
+
+
+            # ==================================================
+            # STEP 3
+            # FRONTEND
+            #
+            # Frontend runs only after backend finishes if both
+            # changed in the same release.
+            # ==================================================
+
+            if [ "$FRONTEND_CHANGED" = true ]; then
+
+                echo
+                echo "============================================================"
+                echo "STARTING FRONTEND PIPELINE"
+                echo "============================================================"
+                echo
+
+
+                FRONTEND_EXECUTION_ID=$(start_pipeline_for_commit \
+                    "$FRONTEND_PIPELINE_NAME" \
+                    "$CURRENT_COMMIT")
+
+
+                echo "Frontend execution ID:"
+                echo "$FRONTEND_EXECUTION_ID"
+
+
+                wait_for_pipeline \
+                    "$FRONTEND_PIPELINE_NAME" \
+                    "$FRONTEND_EXECUTION_ID"
+
+
+            else
+
+                echo "No frontend deployment required."
+
+            fi
+
+        fi
+
+
+        # ======================================================
+        # SAVE SUCCESSFUL DEPLOYMENT CHECKPOINT
+        #
+        # This happens ONLY after every required deployment
+        # completed successfully.
+        # ======================================================
+
+        echo
+        echo "============================================================"
+        echo "UPDATING DEPLOYMENT CHECKPOINT"
+        echo "============================================================"
+        echo
+
+
+        aws ssm put-parameter \
+            --name "$DEPLOYMENT_STATE_PARAMETER" \
+            --type String \
+            --value "$CURRENT_COMMIT" \
+            --overwrite \
+            --region "$AWS_REGION" \
+            >/dev/null
+
+
+        echo "Last successful deployment commit:"
+        echo "$CURRENT_COMMIT"
+
+
+        # ======================================================
+        # COMPLETE
+        # ======================================================
+
+        echo
+        echo "============================================================"
+        echo "DEPLOYMENT COMPLETED SUCCESSFULLY"
+        echo "============================================================"
+        echo

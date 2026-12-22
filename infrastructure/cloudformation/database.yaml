@@ -1,0 +1,182 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >
+  FSANZ Regulatory Assistant - PostgreSQL Database Infrastructure.
+  Creates an RDS DB subnet group and private PostgreSQL database
+  using the existing private database subnets and RDS security group.
+
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: fsanz
+    Description: Project prefix used for AWS resource naming.
+
+  DBName:
+    Type: String
+    Default: fsanzdb
+    Description: Initial PostgreSQL database name.
+
+  DBMasterUsername:
+    Type: String
+    Default: fsanzadmin
+    Description: PostgreSQL master username.
+
+  DBInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    Description: RDS instance class for the project environment.
+
+  DBAllocatedStorage:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    Description: Initial database storage size in GB.
+
+
+Resources:
+
+  # ==========================================================
+  # DATABASE SUBNET GROUP
+  #
+  # RDS will use only the two private database subnets
+  # created through network.yaml.
+  # ==========================================================
+
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+
+      DBSubnetGroupName: !Sub "${ProjectName}-db-subnet-group"
+
+      DBSubnetGroupDescription: Private database subnet group for the FSANZ PostgreSQL database.
+
+      SubnetIds:
+        - Fn::ImportValue: fsanz-private-db-subnet-1-id
+        - Fn::ImportValue: fsanz-private-db-subnet-2-id
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-db-subnet-group"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Database
+
+
+  # ==========================================================
+  # POSTGRESQL RDS INSTANCE
+  # ==========================================================
+
+  PostgreSQLDatabase:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+
+    Properties:
+
+      DBInstanceIdentifier: !Sub "${ProjectName}-app-db"
+
+      Engine: postgres
+
+      DBName: !Ref DBName
+
+      MasterUsername: !Ref DBMasterUsername
+
+      # AWS automatically manages the master password
+      # through AWS Secrets Manager.
+      ManageMasterUserPassword: true
+
+      DBInstanceClass: !Ref DBInstanceClass
+
+      AllocatedStorage: !Ref DBAllocatedStorage
+
+      StorageType: gp3
+
+      StorageEncrypted: true
+
+      # Project environment uses a single RDS instance
+      # to minimise cost.
+      MultiAZ: false
+
+      # Database must not be accessible directly
+      # from the Internet.
+      PubliclyAccessible: false
+
+      DBSubnetGroupName: !Ref DBSubnetGroup
+
+      VPCSecurityGroups:
+        - Fn::ImportValue: fsanz-rds-sg-id
+
+      Port: 5432
+
+      BackupRetentionPeriod: 7
+
+      DeleteAutomatedBackups: false
+
+      AutoMinorVersionUpgrade: true
+
+      CopyTagsToSnapshot: true
+
+      DeletionProtection: false
+
+      Tags:
+        - Key: Name
+          Value: !Sub "${ProjectName}-app-db"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Database
+
+
+Outputs:
+
+  DBInstanceIdentifier:
+    Description: PostgreSQL RDS instance identifier
+    Value: !Ref PostgreSQLDatabase
+    Export:
+      Name: !Sub "${ProjectName}-db-instance-id"
+
+
+  DBEndpoint:
+    Description: PostgreSQL database endpoint
+    Value: !GetAtt PostgreSQLDatabase.Endpoint.Address
+    Export:
+      Name: !Sub "${ProjectName}-db-endpoint"
+
+
+  DBPort:
+    Description: PostgreSQL database port
+    Value: !GetAtt PostgreSQLDatabase.Endpoint.Port
+    Export:
+      Name: !Sub "${ProjectName}-db-port"
+
+
+  DBSubnetGroupName:
+    Description: RDS DB subnet group
+    Value: !Ref DBSubnetGroup
+    Export:
+      Name: !Sub "${ProjectName}-db-subnet-group-name"
+
+
+  DBMasterSecretArn:
+    Description: Secrets Manager ARN containing the RDS master credentials
+    Value: !GetAtt PostgreSQLDatabase.MasterUserSecret.SecretArn
+    Export:
+      Name: !Sub "${ProjectName}-db-master-secret-arn"

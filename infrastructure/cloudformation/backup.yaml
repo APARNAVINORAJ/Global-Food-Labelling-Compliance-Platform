@@ -1,0 +1,193 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >
+  FSANZ Regulatory Assistant - Backup Infrastructure.
+  Creates an AWS Backup vault and backup plan
+  for the PostgreSQL RDS database.
+
+
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: fsanz
+    Description: Project prefix used for AWS resource naming.
+
+
+Resources:
+
+  # ==========================================================
+  # BACKUP SERVICE ROLE
+  # ==========================================================
+
+  BackupServiceRole:
+    Type: AWS::IAM::Role
+
+    Properties:
+
+      RoleName: !Sub "rmit-workload-${ProjectName}-backup-service-role"
+
+      PermissionsBoundary:
+        !Sub "arn:aws:iam::${AWS::AccountId}:policy/your-permissions-boundary"
+
+
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+
+        Statement:
+
+          - Effect: Allow
+
+            Principal:
+              Service:
+                - backup.amazonaws.com
+
+            Action:
+              - sts:AssumeRole
+
+
+      ManagedPolicyArns:
+
+        - arn:aws:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForBackup
+
+
+      Tags:
+
+        - Key: Name
+          Value: !Sub "rmit-workload-${ProjectName}-backup-service-role"
+
+        - Key: Project
+          Value: FSANZ-Regulatory-Assistant
+
+        - Key: Environment
+          Value: Project
+
+        - Key: ManagedBy
+          Value: CloudFormation
+
+        - Key: Component
+          Value: Backup
+
+
+  # ==========================================================
+  # BACKUP VAULT
+  # ==========================================================
+
+  BackupVault:
+    Type: AWS::Backup::BackupVault
+
+    Properties:
+
+      BackupVaultName: !Sub "${ProjectName}-backup-vault"
+
+      BackupVaultTags:
+
+        Project: FSANZ-Regulatory-Assistant
+        Environment: Project
+        ManagedBy: CloudFormation
+        Component: Backup
+
+
+  # ==========================================================
+  # BACKUP PLAN
+  #
+  # Runs once per day and keeps recovery points for 7 days.
+  # ==========================================================
+
+  BackupPlan:
+    Type: AWS::Backup::BackupPlan
+
+    Properties:
+
+      BackupPlan:
+
+        BackupPlanName: !Sub "${ProjectName}-backup-plan"
+
+
+        BackupPlanRule:
+
+          - RuleName: DailyRDSBackup
+
+            TargetBackupVault: !Ref BackupVault
+
+            ScheduleExpression: "cron(0 17 * * ? *)"
+
+            StartWindowMinutes: 60
+
+            CompletionWindowMinutes: 180
+
+            Lifecycle:
+              DeleteAfterDays: 7
+
+
+      BackupPlanTags:
+
+        Project: FSANZ-Regulatory-Assistant
+        Environment: Project
+        ManagedBy: CloudFormation
+        Component: Backup
+
+
+  # ==========================================================
+  # RDS BACKUP SELECTION
+  #
+  # Selects the PostgreSQL RDS database created
+  # through database.yaml.
+  # ==========================================================
+
+  RDSBackupSelection:
+    Type: AWS::Backup::BackupSelection
+
+    Properties:
+
+      BackupPlanId: !Ref BackupPlan
+
+
+      BackupSelection:
+
+        SelectionName: !Sub "${ProjectName}-rds-backup-selection"
+
+        IamRoleArn: !GetAtt BackupServiceRole.Arn
+
+
+        Resources:
+
+          - !Sub
+
+            - "arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:db:${DBInstanceId}"
+
+            - DBInstanceId:
+                Fn::ImportValue: fsanz-db-instance-id
+
+
+# ============================================================
+# OUTPUTS
+# ============================================================
+
+Outputs:
+
+  BackupVaultName:
+    Description: AWS Backup Vault Name
+
+    Value: !Ref BackupVault
+
+    Export:
+      Name: !Sub "${ProjectName}-backup-vault-name"
+
+
+  BackupPlanId:
+    Description: AWS Backup Plan ID
+
+    Value: !Ref BackupPlan
+
+    Export:
+      Name: !Sub "${ProjectName}-backup-plan-id"
+
+
+  BackupServiceRoleArn:
+    Description: AWS Backup Service Role ARN
+
+    Value: !GetAtt BackupServiceRole.Arn
+
+    Export:
+      Name: !Sub "${ProjectName}-backup-service-role-arn"

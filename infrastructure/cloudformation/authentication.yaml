@@ -1,0 +1,137 @@
+AWSTemplateFormatVersion: "2010-09-09"
+
+Description: >
+  FSANZ Regulatory Assistant - Cognito Authentication Infrastructure.
+  Creates the Cognito User Pool, application client and user groups
+  required for application authentication and role-based access.
+
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: fsanz
+    Description: Project prefix used for AWS resource naming.
+
+Resources:
+
+  # ==========================================================
+  # COGNITO USER POOL
+  # ==========================================================
+
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+
+      UserPoolName: !Sub "${ProjectName}-user-pool"
+
+      UsernameAttributes:
+        - email
+
+      AutoVerifiedAttributes:
+        - email
+
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+          TemporaryPasswordValidityDays: 7
+      
+      # only admin can create user
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+
+      UserPoolTags:
+        Project: FSANZ-Regulatory-Assistant
+        Environment: Project
+        ManagedBy: CloudFormation
+        Component: Authentication
+
+
+  # ==========================================================
+  # WEB APPLICATION CLIENT
+  #
+  # No client secret because React is a browser application.
+  # ==========================================================
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+
+      ClientName: !Sub "${ProjectName}-web-client"
+
+      UserPoolId: !Ref UserPool
+
+      GenerateSecret: false
+
+      PreventUserExistenceErrors: ENABLED
+
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+
+
+  # ==========================================================
+  # ADMIN GROUP
+  # ==========================================================
+
+  AdminGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+
+      GroupName: Admin
+
+      Description: >
+        Administrative users with elevated application permissions.
+
+      UserPoolId: !Ref UserPool
+
+      Precedence: 1
+
+
+  # ==========================================================
+  # STANDARD USER GROUP
+  # ==========================================================
+
+  UserGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+
+      GroupName: User
+
+      Description: >
+        Standard FSANZ application users.
+
+      UserPoolId: !Ref UserPool
+
+      Precedence: 10
+
+
+Outputs:
+
+  UserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref UserPool
+    Export:
+      Name: !Sub "${ProjectName}-user-pool-id"
+
+
+  UserPoolArn:
+    Description: Cognito User Pool ARN
+    Value: !GetAtt UserPool.Arn
+    Export:
+      Name: !Sub "${ProjectName}-user-pool-arn"
+
+
+  UserPoolClientId:
+    Description: Cognito Web Application Client ID
+    Value: !Ref UserPoolClient
+    Export:
+      Name: !Sub "${ProjectName}-web-client-id"
